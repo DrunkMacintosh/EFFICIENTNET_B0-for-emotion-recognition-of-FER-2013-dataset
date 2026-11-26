@@ -40,6 +40,7 @@ from sklearn.metrics import classification_report, confusion_matrix
 from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 from PIL import Image
+from tqdm.auto import tqdm
 
 import matplotlib
 matplotlib.use("Agg")
@@ -339,7 +340,10 @@ def apply_cutmix(imgs, labels):
 def train_epoch(model, ema, loader, optimizer, scaler, criterion, use_cutmix, max_batches):
     model.train()
     total_loss = total_correct = total = 0
-    for b, (imgs, labels) in enumerate(loader):
+    n = min(len(loader), max_batches) if max_batches else len(loader)
+    bar = tqdm(loader, total=n, desc="    train", leave=False, mininterval=5,
+               file=sys.stdout, dynamic_ncols=True)
+    for b, (imgs, labels) in enumerate(bar):
         if max_batches and b >= max_batches:
             break
         imgs, labels = imgs.to(DEVICE, non_blocking=True), labels.to(DEVICE, non_blocking=True)
@@ -365,6 +369,9 @@ def train_epoch(model, ema, loader, optimizer, scaler, criterion, use_cutmix, ma
         total_loss    += loss.item() * len(labels)
         total_correct += (logits.argmax(1) == labels_a).sum().item()
         total         += len(labels)
+        if b % 20 == 0:
+            bar.set_postfix(loss=f"{total_loss / total:.4f}")
+    bar.close()
     return total_loss / total, total_correct / total * 100
 
 
@@ -372,7 +379,10 @@ def train_epoch(model, ema, loader, optimizer, scaler, criterion, use_cutmix, ma
 def predict(model, loader, tta, max_batches=0):
     model.eval()
     all_logits, all_true = [], []
-    for b, (imgs, labels) in enumerate(loader):
+    n = min(len(loader), max_batches) if max_batches else len(loader)
+    for b, (imgs, labels) in enumerate(tqdm(loader, total=n, desc="    eval ", leave=False,
+                                            mininterval=5, file=sys.stdout,
+                                            dynamic_ncols=True)):
         if max_batches and b >= max_batches:
             break
         imgs = imgs.to(DEVICE, non_blocking=True)
@@ -484,7 +494,8 @@ def run_stage(stage, args, split, class_root):
     val_loader   = DataLoader(EmotionDataset(class_root, va_p, va_y, eval_tf), shuffle=False, **dl)
     test_loader  = DataLoader(EmotionDataset(class_root, te_p, te_y, eval_tf), shuffle=False, **dl)
 
-    # Model
+    # Model (first run downloads the ~100 MB VGGFace2 weights)
+    print("Building model (downloads VGGFace2 weights on first run)...", flush=True)
     model = FaceEmotionNet(len(CLASSES), dropout=cfg["dropout"],
                            pretrained=None if args.no_pretrained else "vggface2").to(DEVICE)
     if cfg["resume_from"]:
@@ -534,6 +545,8 @@ def run_stage(stage, args, split, class_root):
 
         print(f"\n[{stage}] Phase {pi + 1}/{len(cfg['phases'])}: {ph['label']}  "
               f"(lr={ph['lr']:g}, epochs={epochs}, patience={ph['patience']})")
+        print(f"  {len(train_loader)} batches per epoch; the line for each epoch is "
+              f"printed when it finishes.", flush=True)
         stopped = False
         for epoch in range(start, epochs + 1):
             tr_loss, tr_acc = train_epoch(model, ema, train_loader, optimizer, scaler,
