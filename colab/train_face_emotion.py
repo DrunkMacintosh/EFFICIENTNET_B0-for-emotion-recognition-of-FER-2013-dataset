@@ -122,25 +122,79 @@ def atomic_save(obj, path):
     os.replace(tmp, path)
 
 
+# Accepted folder names per class (compared lower-case)
+CLASS_ALIASES = {
+    "Happy":   {"happy", "happiness"},
+    "Neutral": {"neutral", "neutrality"},
+    "Sad":     {"sad", "sadness"},
+}
+
+
+def class_dirs(root, dirs):
+    """Map each class to its sub-folder of root, or return None if any is missing."""
+    found = {}
+    for cls in CLASSES:
+        match = [d for d in dirs if d.lower().strip() in CLASS_ALIASES[cls]]
+        if not match:
+            return None
+        found[cls] = match[0]
+    return found
+
+
+def extract_nested_archives(data_dir):
+    """Unzip any .zip found inside data_dir (datasets are sometimes zipped twice)."""
+    import zipfile
+    for _ in range(3):
+        zips = [os.path.join(r, f) for r, _, fs in os.walk(data_dir)
+                for f in fs if f.lower().endswith(".zip")]
+        if not zips:
+            return
+        for z in zips:
+            print(f"Extracting nested archive: {z}")
+            with zipfile.ZipFile(z) as zf:
+                zf.extractall(os.path.splitext(z)[0])
+            os.remove(z)
+
+
+def print_tree(data_dir, max_depth=4):
+    import collections
+    print(f"\nFolder layout of {data_dir}:")
+    for root, dirs, files in os.walk(data_dir):
+        depth = root[len(data_dir):].count(os.sep)
+        if depth > max_depth:
+            dirs[:] = []
+            continue
+        exts = collections.Counter(os.path.splitext(f)[1].lower() for f in files)
+        print("  " * depth + (os.path.basename(root) or root) + "/",
+              f"[{len(dirs)} folders, {len(files)} files {dict(exts.most_common(4))}]")
+        if len(dirs) > 12:
+            print("  " * (depth + 1) + f"... folders: {sorted(dirs)[:12]}")
+            dirs[:] = sorted(dirs)[:3]
+
+
 def find_class_root(data_dir):
-    """Return the folder that directly contains Happy/, Neutral/, Sad/
-    (case-insensitive), searching inside data_dir."""
-    want = {c.lower() for c in CLASSES}
-    roots = [root for root, dirs, _ in os.walk(data_dir)
-             if want <= {d.lower() for d in dirs}]
+    """Return the folder that directly contains the Happy/Neutral/Sad
+    sub-folders (case-insensitive, common aliases), searching inside data_dir."""
+    if not os.path.isdir(data_dir) or not os.listdir(data_dir):
+        sys.exit(f"ERROR: {data_dir} is missing or empty. Re-run the download/unzip step.")
+    extract_nested_archives(data_dir)
+    roots = [root for root, dirs, _ in os.walk(data_dir) if class_dirs(root, dirs)]
     if not roots:
-        sys.exit(f"ERROR: no folder containing {CLASSES} sub-folders found under {data_dir}")
+        print_tree(data_dir)
+        sys.exit(f"\nERROR: no folder containing Happy/Neutral/Sad sub-folders found under "
+                 f"{data_dir}. The folder layout is printed above.")
     if len(roots) > 1:
+        print_tree(data_dir)
         sys.exit("ERROR: several folders contain Happy/Neutral/Sad sub-folders:\n  "
                  + "\n  ".join(roots) + "\nPass the one to use as --data-dir.")
     return roots[0]
 
 
 def collect(class_root):
-    lower = {d.lower(): d for d in os.listdir(class_root)}
+    mapping = class_dirs(class_root, os.listdir(class_root))
     paths, labels = [], []
     for idx, cls in enumerate(CLASSES):
-        d = os.path.join(class_root, lower[cls.lower()])
+        d = os.path.join(class_root, mapping[cls])
         files = sorted(f for f in os.listdir(d) if f.endswith(EXTS))
         paths.extend(os.path.relpath(os.path.join(d, f), class_root) for f in files)
         labels.extend([idx] * len(files))
