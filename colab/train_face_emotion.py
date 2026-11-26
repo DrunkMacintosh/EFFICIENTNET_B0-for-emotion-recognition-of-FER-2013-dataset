@@ -131,11 +131,16 @@ CLASS_ALIASES = {
 }
 
 
+def _norm(name):
+    """'happy (RAFDB+BALANCED AFFECTNET+FER-2013)' -> 'happy'"""
+    return name.split("(")[0].strip().lower()
+
+
 def class_dirs(root, dirs):
     """Map each class to its sub-folder of root, or return None if any is missing."""
     found = {}
     for cls in CLASSES:
-        match = [d for d in dirs if d.lower().strip() in CLASS_ALIASES[cls]]
+        match = [d for d in dirs if _norm(d) in CLASS_ALIASES[cls]]
         if not match:
             return None
         found[cls] = match[0]
