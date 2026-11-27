@@ -4,16 +4,24 @@ The v5–v7 weights (`face_emotion.pth`) were git-ignored and never pushed, so t
 have to be rebuilt by re-running the training chain. Each version continues from
 the previous one's weights.
 
-| File | What it is |
-|---|---|
-| `retrain_v5_v6_v7.ipynb` | Colab notebook: mounts Drive, downloads the dataset from Hugging Face, trains, shows results, optionally backs weights up to a private HF repo |
-| `train_face_emotion.py` | The training script (also embedded in the notebook) |
+Run the three notebooks in order. Each trains one stage and saves to the same
+Google Drive folder (`MyDrive/face_emotion_retrain`):
+
+| Notebook | Stage | Starts from | Original test acc |
+|---|---|---|---|
+| `1_train_v5.ipynb` | v5 | VGGFace2 pretrained backbone | 86.68% |
+| `2_train_v6.ipynb` | v6 | v5 weights | 87.25% |
+| `3_train_v7.ipynb` | v7 | v6 weights | 88.12% |
+
+`train_face_emotion.py` is the training script; each notebook embeds a copy of it.
 
 ## How to run
 
-1. Open `retrain_v5_v6_v7.ipynb` in Colab (*File → Open notebook → GitHub*, or upload it).
-2. *Runtime → Change runtime type → GPU*.
-3. *Runtime → Run all*.
+1. Open `1_train_v5.ipynb` in Colab (*File → Open notebook → GitHub*, or upload it).
+2. *Runtime → Change runtime type → T4 GPU*, then *Runtime → Run all*.
+3. If Colab cuts off, reopen the same notebook and *Run all* again. Step 5 shows the
+   saved progress, and training continues from the last finished epoch.
+4. When it reports the stage finished, move on to the next notebook.
 
 ## Differences from the original scripts
 

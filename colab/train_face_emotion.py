@@ -178,6 +178,26 @@ def print_tree(data_dir, max_depth=4):
             dirs[:] = sorted(dirs)[:3]
 
 
+def write_progress(stage_dir, stage, cfg, phase_idx, epoch, done_hists, hist=None):
+    """Small JSON next to the checkpoint so a notebook can show progress
+    without loading the large checkpoint file."""
+    phases = []
+    for i, ph in enumerate(cfg["phases"]):
+        if i < len(done_hists):
+            h, status = done_hists[i], "done"
+        elif i == phase_idx and hist is not None:
+            h, status = hist, f"in progress (epoch {epoch} of {ph['epochs']} max)"
+        else:
+            h, status = None, "not started"
+        phases.append({"phase": f"{i + 1}/{len(cfg['phases'])} {ph['label']}", "status": status,
+                       "epochs_done": len(h["val_acc"]) if h else 0,
+                       "best_val_acc": round(max(h["val_acc"]), 2) if h and h["val_acc"] else None})
+    info = {"stage": stage, "saved_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "phases": phases}
+    with open(os.path.join(stage_dir, "progress.json"), "w") as f:
+        json.dump(info, f, indent=2)
+
+
 def find_class_root(data_dir):
     """Return the folder that directly contains the Happy/Neutral/Sad
     sub-folders (case-insensitive, common aliases), searching inside data_dir."""
@@ -583,6 +603,8 @@ def run_stage(stage, args, split, class_root):
                     "hist": hist, "done_hists": done_hists,
                     "sampler_rng": sampler_gen.get_state(), "rng": rng_state(),
                 }, ckpt_path)
+                write_progress(stage_dir, stage, cfg, pi, epoch, done_hists, hist)
+                print("    checkpoint saved to Drive", flush=True)
             if stopped:
                 break
 
@@ -595,6 +617,8 @@ def run_stage(stage, args, split, class_root):
         atomic_save({"stage": stage, "phase": pi + 1, "epoch": 0,
                      "model": model.state_dict(), "ema": ema.model.state_dict(),
                      "scaler": scaler.state_dict(), "done_hists": done_hists}, ckpt_path)
+        write_progress(stage_dir, stage, cfg, pi + 1, 0, done_hists)
+        print(f"  Phase {pi + 1} finished; checkpoint saved to Drive", flush=True)
 
     # Test (EMA weights). v5 was evaluated without TTA, v6/v7 with TTA.
     logits, y = predict(ema.model, test_loader, cfg["tta"])
@@ -626,6 +650,8 @@ def run_stage(stage, args, split, class_root):
         json.dump(history, f, indent=2)
     save_plots(stage_dir, history, confusion_matrix(y, preds), acc, timestamp)
     os.remove(ckpt_path)
+    if os.path.exists(os.path.join(stage_dir, "progress.json")):
+        os.remove(os.path.join(stage_dir, "progress.json"))
     print(f"[{stage}] done. Outputs in {stage_dir}")
 
 
