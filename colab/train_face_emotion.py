@@ -26,7 +26,7 @@ Usage:
   python train_face_emotion.py --stage all ...  (runs whatever is not done yet)
 """
 
-import argparse, copy, datetime, itertools, json, os, random, shutil, sys
+import argparse, copy, datetime, itertools, json, os, random, shutil, sys, time
 
 import numpy as np
 import torch
@@ -176,6 +176,50 @@ def print_tree(data_dir, max_depth=4):
         if len(dirs) > 12:
             print("  " * (depth + 1) + f"... folders: {sorted(dirs)[:12]}")
             dirs[:] = sorted(dirs)[:3]
+
+
+# ── Optional: Hugging Face sync + time limit (used on Kaggle) ────────────────
+class HFSync:
+    """Mirror out_dir to a private Hugging Face model repo, so a new Kaggle run
+    can continue where the previous one stopped."""
+    def __init__(self, repo_id, out_dir, minutes):
+        from huggingface_hub import HfApi
+        self.token = os.environ.get("HF_TOKEN")
+        if not self.token:
+            sys.exit("ERROR: --hf-repo needs an HF_TOKEN environment variable (a write token).")
+        self.api, self.repo, self.out_dir = HfApi(token=self.token), repo_id, out_dir
+        self.interval, self.last = minutes * 60, time.time()
+        self.api.create_repo(repo_id, private=True, exist_ok=True)
+
+    def pull(self):
+        from huggingface_hub import snapshot_download
+        print(f"Downloading saved progress from https://huggingface.co/{self.repo} ...", flush=True)
+        snapshot_download(self.repo, local_dir=self.out_dir, token=self.token)
+
+    def push(self, stage, force=False):
+        if not force and time.time() - self.last < self.interval:
+            return
+        try:
+            self.api.upload_folder(
+                folder_path=self.out_dir, repo_id=self.repo,
+                allow_patterns=["split.json", f"{stage}/*"], ignore_patterns=["*.tmp"],
+                delete_patterns=[f"{stage}/*"],
+                commit_message=f"{stage} progress {datetime.datetime.now():%Y-%m-%d %H:%M}")
+            # keep only the latest version so old checkpoints don't pile up
+            self.api.super_squash_history(self.repo)
+            self.last = time.time()
+            print(f"    progress uploaded to Hugging Face ({self.repo})", flush=True)
+        except Exception as e:   # never let a sync problem stop training
+            print(f"    WARNING: Hugging Face upload failed ({e}); will retry later", flush=True)
+
+
+SYNC = None          # HFSync instance when --hf-repo is given
+DEADLINE = None      # time.time() after which no new epoch is started
+EPOCH_SECONDS = 0.0  # duration of the last epoch, to predict the next one
+
+
+def out_of_time():
+    return DEADLINE is not None and time.time() + EPOCH_SECONDS * 1.15 > DEADLINE
 
 
 def write_progress(stage_dir, stage, cfg, phase_idx, epoch, done_hists, hist=None):
@@ -497,7 +541,7 @@ def run_stage(stage, args, split, class_root):
 
     if os.path.exists(final) and not args.force:
         print(f"\n[{stage}] already done: {final} (use --force to retrain)")
-        return
+        return "done"
 
     print(f"\n{'=' * 70}\n[{stage}] starting on {DEVICE}"
           + (f" ({torch.cuda.get_device_name(0)})" if DEVICE.type == "cuda" else ""))
@@ -547,9 +591,12 @@ def run_stage(stage, args, split, class_root):
               f"after epoch {state['epoch']}")
     done_hists = state["done_hists"] if state else []
 
+    global EPOCH_SECONDS
     for pi, ph in enumerate(cfg["phases"]):
         if state and pi < state["phase"]:
             continue
+        if out_of_time():
+            return "paused"
         set_trainable(model, ph["unfreeze"])
         optimizer = torch.optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()),
                                       lr=ph["lr"], weight_decay=1e-4)
@@ -574,11 +621,16 @@ def run_stage(stage, args, split, class_root):
               f"printed when it finishes.", flush=True)
         stopped = False
         for epoch in range(start, epochs + 1):
+            if out_of_time():
+                print("\n  Time limit reached: progress is saved. Run again to continue.")
+                return "paused"
+            t0 = time.time()
             tr_loss, tr_acc = train_epoch(model, ema, train_loader, optimizer, scaler,
                                           criterion, cfg["cutmix"], args.max_batches)
             va_loss, va_acc = eval_epoch(ema.model, val_loader, criterion, cfg["tta"],
                                          args.max_batches)
             scheduler.step()
+            EPOCH_SECONDS = time.time() - t0
             for k, v in zip(hist, (tr_loss, tr_acc, va_loss, va_acc)):
                 hist[k].append(v)
             print(f"  Epoch {epoch:>2}/{epochs}  train loss={tr_loss:.4f} acc={tr_acc:.1f}%  "
@@ -604,7 +656,9 @@ def run_stage(stage, args, split, class_root):
                     "sampler_rng": sampler_gen.get_state(), "rng": rng_state(),
                 }, ckpt_path)
                 write_progress(stage_dir, stage, cfg, pi, epoch, done_hists, hist)
-                print("    checkpoint saved to Drive", flush=True)
+                print("    checkpoint saved", flush=True)
+                if SYNC:
+                    SYNC.push(stage)
             if stopped:
                 break
 
@@ -618,7 +672,9 @@ def run_stage(stage, args, split, class_root):
                      "model": model.state_dict(), "ema": ema.model.state_dict(),
                      "scaler": scaler.state_dict(), "done_hists": done_hists}, ckpt_path)
         write_progress(stage_dir, stage, cfg, pi + 1, 0, done_hists)
-        print(f"  Phase {pi + 1} finished; checkpoint saved to Drive", flush=True)
+        print(f"  Phase {pi + 1} finished; checkpoint saved", flush=True)
+        if SYNC:
+            SYNC.push(stage, force=True)
 
     # Test (EMA weights). v5 was evaluated without TTA, v6/v7 with TTA.
     logits, y = predict(ema.model, test_loader, cfg["tta"])
@@ -653,6 +709,9 @@ def run_stage(stage, args, split, class_root):
     if os.path.exists(os.path.join(stage_dir, "progress.json")):
         os.remove(os.path.join(stage_dir, "progress.json"))
     print(f"[{stage}] done. Outputs in {stage_dir}")
+    if SYNC:
+        SYNC.push(stage, force=True)
+    return "done"
 
 
 def main():
@@ -667,20 +726,42 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--force", action="store_true",
                     help="retrain a stage even if its weights already exist")
+    ap.add_argument("--time-limit-hours", type=float, default=0,
+                    help="stop cleanly (progress saved) before this many hours; 0 = no limit")
+    ap.add_argument("--hf-repo", default="",
+                    help="private HF model repo to save/restore progress (needs HF_TOKEN)")
+    ap.add_argument("--hf-sync-minutes", type=float, default=30,
+                    help="upload progress to --hf-repo at most this often")
     # Testing aids only (keep at defaults for a real run)
     ap.add_argument("--epochs-cap", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--max-batches", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--no-pretrained", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
+    global SYNC, DEADLINE
+    t_start = time.time()
+    if args.time_limit_hours:
+        # leave ~15 min for the final test evaluation, plots and upload
+        DEADLINE = t_start + args.time_limit_hours * 3600 - 15 * 60
     os.makedirs(args.out_dir, exist_ok=True)
+    if args.hf_repo:
+        SYNC = HFSync(args.hf_repo, args.out_dir, args.hf_sync_minutes)
+        SYNC.pull()
     class_root = find_class_root(args.data_dir)
     print(f"Dataset folder: {class_root}")
     split = load_or_make_split(class_root, args.out_dir, args.seed)
 
     stages = ORDER if args.stage == "all" else [args.stage]
+    if SYNC and not SYNC.api.file_exists(SYNC.repo, "split.json"):
+        SYNC.api.upload_file(path_or_fileobj=os.path.join(args.out_dir, "split.json"),
+                             path_in_repo="split.json", repo_id=SYNC.repo)
+    paused = False
     for st in stages:
-        run_stage(st, args, split, class_root)
+        if run_stage(st, args, split, class_root) == "paused":
+            paused = True
+            if SYNC:
+                SYNC.push(st, force=True)
+            break
 
     print("\nSummary:")
     for st in ORDER:
@@ -688,6 +769,11 @@ def main():
         if os.path.exists(h):
             with open(h) as f:
                 print(f"  {st}: {json.load(f)['test_acc']:.2f}%")
+        else:
+            print(f"  {st}: not finished")
+    if paused:
+        print("\nSTOPPED EARLY because of the time limit. All progress is saved: "
+              "run again to continue.")
 
 
 if __name__ == "__main__":
